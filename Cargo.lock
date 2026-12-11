@@ -1204,6 +1204,7 @@ dependencies = [
  "serde",
  "serde_json",
  "serde_yaml",
+ "terminal-graphics",
  "tokio",
 ]
 
@@ -2789,6 +2790,15 @@ dependencies = [
  "rustix 1.1.6",
  "signal-hook",
  "windows-sys 0.101.0",
+]
+
+[[package]]
+name = "terminal-graphics"
+version = "0.1.0"
+source = "git+https://github.com/pschmitt/console?rev=13b8d4aee5ff867256e1479a6ddbb2b2175ec21a#13b8d4aee5ff867256e1479a6ddbb2b2175ec21a"
+dependencies = [
+ "base64 0.23.1",
+ "image",
 ]
 
 [[package]]

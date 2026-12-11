@@ -28,10 +28,11 @@ use ratatui::{
         ScrollbarOrientation, ScrollbarState, Wrap,
     },
 };
+mod picture;
+use picture::Picture;
 use ratatui_image::{
     FontSize, Resize, StatefulImage,
     picker::Picker,
-    protocol::StatefulProtocol,
     thread::{ResizeRequest, ThreadProtocol},
 };
 use reqwest::{Client as HttpClient, StatusCode};
@@ -2037,7 +2038,7 @@ struct MediaSource {
     size: Option<u64>,
 }
 
-type PosterFetch = Result<Option<(Vec<u8>, StatefulProtocol)>>;
+type PosterFetch = Result<Option<(Vec<u8>, Picture)>>;
 type PosterTask = tokio::task::JoinHandle<(String, PosterFetch)>;
 type CatalogTask = tokio::task::JoinHandle<Result<(JellyfinApi, Vec<MediaItem>)>>;
 type MediaSummary = Vec<(String, String)>;
@@ -2045,7 +2046,7 @@ type MediaSummary = Vec<(String, String)>;
 type FileInfo = (String, Option<std::result::Result<MediaSummary, String>>);
 type FileInfoTask = tokio::task::JoinHandle<Result<MediaSummary>>;
 /// Jellyfin rows, overview and (optional) still image for the file info popup.
-type FileMeta = (MediaSummary, String, Option<StatefulProtocol>);
+type FileMeta = (MediaSummary, String, Option<Picture>);
 type FileMetaTask = tokio::task::JoinHandle<Result<FileMeta>>;
 /// ffprobe result for a local file: detail rows plus short badges for list rows.
 #[derive(Clone)]
@@ -2073,7 +2074,7 @@ struct JobDetails {
     tagline: Option<String>,
     overview: String,
     episodes: HashMap<String, EpisodeInfo>,
-    poster: Option<StatefulProtocol>,
+    poster: Option<Picture>,
 }
 type JobDetailsTask = tokio::task::JoinHandle<Result<JobDetails>>;
 /// Library browser items share the job details cache under this key prefix,
@@ -2417,12 +2418,11 @@ async fn jellyfin_job_poster_catalog(
     Ok((api, posters))
 }
 
-async fn fetch_poster_protocol(
+async fn fetch_poster(
     api: JellyfinApi,
     item: MediaItem,
-    picker: Picker,
     cached_data: Option<Vec<u8>>,
-) -> Result<Option<(Vec<u8>, StatefulProtocol)>> {
+) -> Result<Option<(Vec<u8>, Picture)>> {
     let data = if let Some(data) = cached_data {
         Some(data)
     } else {
@@ -2451,7 +2451,7 @@ async fn fetch_poster_protocol(
         return Ok(None);
     };
     let cached_data = data.clone();
-    let protocol = tokio::task::spawn_blocking(move || poster_protocol(&picker, &data))
+    let protocol = tokio::task::spawn_blocking(move || poster_protocol(&data))
         .await
         .context("poster decoder worker stopped")??;
     Ok(Some((cached_data, protocol)))
@@ -2460,9 +2460,8 @@ async fn fetch_poster_protocol(
 fn request_poster(
     browser: &mut ExploreState,
     item: MediaItem,
-    picker: &Picker,
     cache: &HashMap<String, Vec<u8>>,
-    image: &mut ThreadProtocol,
+    image: &mut Option<Picture>,
     image_task: &mut Option<PosterTask>,
 ) -> Result<()> {
     if browser.poster_id.as_deref() == Some(item.id.as_str())
@@ -2477,15 +2476,15 @@ fn request_poster(
     browser.poster_id = Some(item.id.clone());
     browser.poster_loading = true;
     browser.poster_loaded = false;
-    image.empty_protocol();
+    *image = None;
     if let Some(task) = image_task.take() {
         task.abort();
     }
-    let picker = picker.clone();
+
     let item_id = item.id.clone();
     let cached_data = cache.get(&item.id).cloned();
     *image_task = Some(tokio::spawn(async move {
-        let result = fetch_poster_protocol(api, item, picker, cached_data).await;
+        let result = fetch_poster(api, item, cached_data).await;
         (item_id, result)
     }));
     Ok(())
@@ -2536,9 +2535,9 @@ async fn jellyfin_poster(api: &JellyfinApi, item: &MediaItem) -> Result<Option<V
     ))
 }
 
-fn poster_protocol(picker: &Picker, data: &[u8]) -> Result<StatefulProtocol> {
+fn poster_protocol(data: &[u8]) -> Result<Picture> {
     let image = image::load_from_memory(data).context("decode Jellyfin poster")?;
-    Ok(picker.new_resize_protocol(image))
+    Ok(Picture::new(image))
 }
 
 /// Record ad-hoc library items as queued; a detached `jellysync fetch` worker downloads them.
@@ -2699,134 +2698,35 @@ async fn finish_library_jobs(config: &Config) {
     }
 }
 
-/// The attached tmux client that most recently used our window, i.e. the one that
-/// launched jellysync. None outside tmux or when only one client views the window.
-fn tmux_active_client() -> Option<String> {
-    let pane = env::var("TMUX_PANE").ok()?;
-    env::var_os("TMUX")?;
-    let tmux = |args: &[&str]| {
-        std::process::Command::new("tmux")
-            .args(args)
-            .stdin(Stdio::null())
-            .stderr(Stdio::null())
-            .output()
-            .ok()
-            .filter(|output| output.status.success())
-            .map(|output| String::from_utf8_lossy(&output.stdout).into_owned())
-    };
-    let window = tmux(&["display-message", "-p", "-t", &pane, "#{window_id}"])?;
-    let window = window.trim();
-    let clients = tmux(&[
-        "list-clients",
-        "-F",
-        "#{client_activity}\t#{window_id}\t#{client_name}",
-    ])?;
-    let viewers: Vec<(u64, String)> = clients
-        .lines()
-        .filter_map(|line| {
-            let mut fields = line.splitn(3, '\t');
-            let activity = fields.next()?.parse().ok()?;
-            let window_id = fields.next()?;
-            let name = fields.next()?;
-            (window_id == window).then(|| (activity, name.to_string()))
-        })
-        .collect();
-    // With a single viewer there is no other client to steal the window size.
-    if viewers.len() < 2 {
-        return None;
-    }
-    viewers.into_iter().max().map(|(_, name)| name)
-}
-
-/// How often to re-check the viewing tmux client's cell size.
+/// How often to check for a change of viewing terminal.
 const CELL_CHECK_INTERVAL: Duration = Duration::from_secs(5);
-
-/// Inside tmux the cell-size query is answered by tmux with the size of some
-/// client, which is wrong when clients with different fonts or DPI view the
-/// session (e.g. a HiDPI laptop plus an SSH client): kitty then shows images
-/// too large and crops them. Use the cell size of the client actually looking at
-/// this pane instead.
-#[allow(deprecated)]
-fn with_viewer_cell_size(picker: Picker) -> Picker {
-    let Some(cell) = tmux_viewer_cell_size() else {
-        return picker;
-    };
-    let font_size = picker.font_size();
-    if cell == (font_size.width, font_size.height) {
-        return picker;
-    }
-    let protocol = picker.protocol_type();
-    let mut updated = Picker::from_fontsize(cell.into());
-    updated.set_protocol_type(protocol);
-    updated
-}
 
 #[allow(deprecated)]
 fn fallback_picker() -> Picker {
     Picker::from_fontsize(FontSize::new(8, 16))
 }
 
-fn tmux_viewer_cell_size() -> Option<(u16, u16)> {
-    let pane = env::var("TMUX_PANE").ok()?;
-    env::var_os("TMUX")?;
-    let tmux = |args: &[&str]| {
-        std::process::Command::new("tmux")
-            .args(args)
-            .stdin(Stdio::null())
-            .stderr(Stdio::null())
-            .output()
-            .ok()
-            .filter(|output| output.status.success())
-            .map(|output| String::from_utf8_lossy(&output.stdout).into_owned())
-    };
-    let window = tmux(&["display-message", "-p", "-t", &pane, "#{window_id}"])?;
-    let clients = tmux(&[
-        "list-clients",
-        "-F",
-        "#{client_activity}\t#{window_id}\t#{client_cell_width}\t#{client_cell_height}",
-    ])?;
-    viewer_cell_size(&clients, window.trim())
-}
+#[allow(deprecated)]
+fn tmux_image_picker(viewers: Option<&terminal_graphics::tmux::Viewers>) -> Picker {
+    use ratatui_image::picker::ProtocolType;
 
-/// Cell size of the most recently active client viewing `window`, from
-/// `list-clients` output (activity, window id, cell width, cell height).
-fn viewer_cell_size(clients: &str, window: &str) -> Option<(u16, u16)> {
-    clients
-        .lines()
-        .filter_map(|line| {
-            let fields: Vec<&str> = line.split('\t').collect();
-            let [activity, window_id, width, height] = fields[..] else {
-                return None;
-            };
-            let (width, height): (u16, u16) = (width.parse().ok()?, height.parse().ok()?);
-            (window_id == window && width > 0 && height > 0)
-                .then_some((activity.parse::<u64>().ok()?, (width, height)))
-        })
-        .max_by_key(|(activity, _)| *activity)
-        .map(|(_, cell)| cell)
-}
-
-/// The image-capability query is passed through to every tmux client viewing this
-/// window. Their terminals' replies count as input, so with `window-size latest` another
-/// (smaller) client becomes the latest and the window shrinks until the user presses a
-/// key. Make the launching client the latest again, now and once more for late replies.
-fn reclaim_tmux_window(client: String) {
-    let reclaim = move || {
-        let Ok(pane) = env::var("TMUX_PANE") else {
-            return;
-        };
-        let _ = std::process::Command::new("tmux")
-            .args(["switch-client", "-c", &client, "-t", &pane])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
+    let client = viewers.and_then(terminal_graphics::tmux::Viewers::active);
+    let cell = client.and_then(|client| client.cell).unwrap_or((8, 16));
+    let mut picker = Picker::from_fontsize(cell.into());
+    let protocol = match client {
+        Some(client) if client.kitty_or_termuxpp() => ProtocolType::Kitty,
+        Some(client) if client.version.to_ascii_lowercase().starts_with("ghostty") => {
+            ProtocolType::Kitty
+        }
+        Some(client)
+            if viewers.is_some_and(|viewers| viewers.sixel) && client.has_feature("sixel") =>
+        {
+            ProtocolType::Sixel
+        }
+        _ => ProtocolType::Halfblocks,
     };
-    reclaim();
-    std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_millis(1500));
-        reclaim();
-    });
+    picker.set_protocol_type(protocol);
+    picker
 }
 
 /// Start a detached worker that keeps downloading after the TUI exits.
@@ -5000,15 +4900,16 @@ async fn tui(mut config: Config, config_path: PathBuf) -> Result<()> {
     let result = async move {
         let backend = CrosstermBackend::new(out);
         let mut terminal = Terminal::new(backend)?;
-        let tmux_client = tmux_active_client();
+        let in_tmux = env::var_os("TMUX").is_some();
         let query_started = Instant::now();
-        let picker = Picker::from_query_stdio().unwrap_or_else(|_| fallback_picker());
-        let mut picker = with_viewer_cell_size(picker);
+        let mut viewers = in_tmux.then(terminal_graphics::tmux::query).flatten();
+        let mut picker = if in_tmux {
+            tmux_image_picker(viewers.as_ref())
+        } else {
+            Picker::from_query_stdio().unwrap_or_else(|_| fallback_picker())
+        };
         let mut cell_checked_at = Instant::now();
-        if let Some(client) = tmux_client {
-            reclaim_tmux_window(client);
-        }
-        if query_started.elapsed() >= Duration::from_millis(900) {
+        if !in_tmux && query_started.elapsed() >= Duration::from_millis(900) {
             // ratatui-image gives up after 1s but leaves its query thread blocked on stdin,
             // where it swallows keystrokes until it reads a Device Status Report. Request one
             // so that thread exits before our event loop starts reading input.
@@ -5019,6 +4920,7 @@ async fn tui(mut config: Config, config_path: PathBuf) -> Result<()> {
         }
         let mut poster_cache = HashMap::<String, Vec<u8>>::new();
         let mut poster_cache_order = VecDeque::<String>::new();
+        let mut poster_protocol: Option<Picture> = None;
         let (resize_request_tx, resize_request_rx) = std::sync::mpsc::channel::<ResizeRequest>();
         let (resize_response_tx, resize_response_rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
@@ -5028,7 +4930,10 @@ async fn tui(mut config: Config, config_path: PathBuf) -> Result<()> {
                 }
             }
         });
-        let mut poster_protocol = ThreadProtocol::new(resize_request_tx, None);
+        let mut threaded_poster = ThreadProtocol::new(resize_request_tx, None);
+        let mut threaded_poster_key = None;
+        let mut image_generation = 0u64;
+        let mut image_revision = 0u64;
         let mut selected = 0usize;
         let mut selected_download = 0usize;
         let mut download_focus = false;
@@ -5073,7 +4978,7 @@ async fn tui(mut config: Config, config_path: PathBuf) -> Result<()> {
         let mut library_cache: Option<(JellyfinApi, Vec<MediaItem>)> = None;
         let mut job_poster_catalog_task: Option<JobPosterCatalogTask> = None;
         let mut job_poster_tasks = HashMap::<String, PosterTask>::new();
-        let mut job_poster_protocols = HashMap::<String, StatefulProtocol>::new();
+        let mut job_poster_protocols = HashMap::<String, Picture>::new();
         // Jellyfin item per job (from the poster catalog) and its detailed metadata.
         let mut job_items = HashMap::<String, MediaItem>::new();
         let mut job_details = HashMap::<String, JobDetails>::new();
@@ -5082,7 +4987,7 @@ async fn tui(mut config: Config, config_path: PathBuf) -> Result<()> {
         let mut probe_cache = HashMap::<PathBuf, std::result::Result<MediaProbe, String>>::new();
         let mut probe_tasks = HashMap::<PathBuf, ProbeTask>::new();
         let mut explore_poster_tasks = HashMap::<String, PosterTask>::new();
-        let mut explore_poster_protocols = HashMap::<String, StatefulProtocol>::new();
+        let mut explore_poster_protocols = HashMap::<String, Picture>::new();
         let mut explore_poster_failed = HashSet::<String>::new();
         let mut preview_episode_task: Option<PreviewEpisodeTask> = None;
         let mut poster_task: Option<PosterTask> = None;
@@ -5111,46 +5016,32 @@ async fn tui(mut config: Config, config_path: PathBuf) -> Result<()> {
         let mut dashboard_refreshed_at = Instant::now();
         loop {
             terminal.autoresize()?;
-            if cell_checked_at.elapsed() >= CELL_CHECK_INTERVAL {
+            if in_tmux && cell_checked_at.elapsed() >= CELL_CHECK_INTERVAL {
                 cell_checked_at = Instant::now();
-                let updated = with_viewer_cell_size(picker.clone());
-                let updated_font_size = updated.font_size();
-                let current_font_size = picker.font_size();
-                if (updated_font_size.width, updated_font_size.height)
-                    != (current_font_size.width, current_font_size.height)
-                {
-                    // Images are encoded for a cell size; re-render them all for the new one.
-                    picker = updated;
-                    for (_, task) in job_poster_tasks.drain() {
-                        task.abort();
+                if let Some(current) = terminal_graphics::tmux::query() {
+                    let previous_ids = viewers
+                        .as_ref()
+                        .into_iter()
+                        .flat_map(|viewers| viewers.clients.iter().map(|client| &client.id));
+                    if !previous_ids.eq(current.clients.iter().map(|client| &client.id)) {
+                        image_generation = image_generation.wrapping_add(1);
                     }
-                    job_poster_protocols.clear();
-                    for (_, task) in job_details_tasks.drain() {
-                        task.abort();
+                    let updated = tmux_image_picker(Some(&current));
+                    let current_type = picker.protocol_type();
+                    let next_type = updated.protocol_type();
+                    let changed = next_type != current_type
+                        || (next_type != ratatui_image::picker::ProtocolType::Kitty
+                            && {
+                                let previous = picker.font_size();
+                                let current = updated.font_size();
+                                (current.width, current.height) != (previous.width, previous.height)
+                            });
+                    if changed {
+                        picker = updated;
+                        image_revision = image_revision.wrapping_add(1);
+                        terminal.clear()?;
                     }
-                    job_details.clear();
-                    for (_, task) in explore_poster_tasks.drain() {
-                        task.abort();
-                    }
-                    explore_poster_protocols.clear();
-                    if let Some(task) = poster_task.take() {
-                        task.abort();
-                    }
-                    poster_protocol.empty_protocol();
-                    if let Some(browser) = explore.as_mut() {
-                        browser.poster_id = None;
-                        browser.poster_loading = false;
-                        browser.poster_loaded = false;
-                    }
-                    if online != Some(Some(false)) && config.jellyfin.is_some() {
-                        if let Some(task) = job_poster_catalog_task.take() {
-                            task.abort();
-                        }
-                        let config = config.clone();
-                        job_poster_catalog_task = Some(tokio::spawn(async move {
-                            jellyfin_job_poster_catalog(&config).await
-                        }));
-                    }
+                    viewers = Some(current);
                 }
             }
             if dashboard_task
@@ -5338,7 +5229,7 @@ async fn tui(mut config: Config, config_path: PathBuf) -> Result<()> {
             while let Ok(result) = resize_response_rx.try_recv() {
                 match result {
                     Ok(response) => {
-                        poster_protocol.update_resized_protocol(response);
+                        threaded_poster.update_resized_protocol(response);
                     }
                     Err(error) => {
                         explore_notice = Some((format!("Poster rendering failed: {error}"), false));
@@ -5358,7 +5249,7 @@ async fn tui(mut config: Config, config_path: PathBuf) -> Result<()> {
                                 && let Err(error) = request_poster(
                                     browser,
                                     item,
-                                    &picker,
+
                                     &poster_cache,
                                     &mut poster_protocol,
                                     &mut poster_task,
@@ -5398,13 +5289,13 @@ async fn tui(mut config: Config, config_path: PathBuf) -> Result<()> {
                         }
                         let item_id = item.id.clone();
                         let cached_data = poster_cache.get(&item_id).cloned();
-                        let picker = picker.clone();
+
                         let api = api.clone();
                         job_poster_tasks.insert(
                             job_name,
                             tokio::spawn(async move {
                                 let result =
-                                    fetch_poster_protocol(api, item, picker, cached_data).await;
+                                    fetch_poster(api, item, cached_data).await;
                                 (item_id, result)
                             }),
                         );
@@ -5505,16 +5396,17 @@ async fn tui(mut config: Config, config_path: PathBuf) -> Result<()> {
                                             poster_cache.remove(&expired);
                                         }
                                     }
-                                    poster_protocol.replace_protocol(protocol);
+                                    poster_protocol = Some(protocol);
+                                    threaded_poster_key = None;
                                     browser.poster_loaded = true;
                                 }
                                 Ok(None) => {
-                                    poster_protocol.empty_protocol();
+                                    poster_protocol = None;
                                     browser.poster_loaded = false;
                                     browser.poster_id = None;
                                 }
                                 Err(error) => {
-                                    poster_protocol.empty_protocol();
+                                    poster_protocol = None;
                                     browser.poster_loaded = false;
                                     browser.poster_id = None;
                                     explore_notice = Some((format!("Poster unavailable: {error:#}"), false));
@@ -5557,13 +5449,13 @@ async fn tui(mut config: Config, config_path: PathBuf) -> Result<()> {
                         continue;
                     }
                     let item_id = item.id.clone();
-                    let picker = picker.clone();
+
                     let cached_data = poster_cache.get(&item_id).cloned();
                     let api = api.clone();
                     explore_poster_tasks.insert(
                         item_id.clone(),
                         tokio::spawn(async move {
-                            let result = fetch_poster_protocol(api, item, picker, cached_data).await;
+                            let result = fetch_poster(api, item, cached_data).await;
                             (item_id, result)
                         }),
                     );
@@ -5703,7 +5595,7 @@ async fn tui(mut config: Config, config_path: PathBuf) -> Result<()> {
                     tokio::spawn(jellyfin_job_details(
                         api,
                         item.clone(),
-                        picker.clone(),
+
                         poster_cache.get(&item.id).cloned(),
                     )),
                 );
@@ -5718,7 +5610,7 @@ async fn tui(mut config: Config, config_path: PathBuf) -> Result<()> {
                 let browsing = job_details_tasks.keys().any(|name| name.starts_with(BROWSE_DETAILS_PREFIX));
                 if !browsing && !job_details.contains_key(&key) && !job_details_failed.contains(&key) {
                     let cached = poster_cache.get(&item.id).cloned();
-                    job_details_tasks.insert(key, tokio::spawn(jellyfin_job_details(api, item, picker.clone(), cached)));
+                    job_details_tasks.insert(key, tokio::spawn(jellyfin_job_details(api, item, cached)));
                 }
             }
             if let Some(item_id) = focus_item
@@ -6144,6 +6036,11 @@ async fn tui(mut config: Config, config_path: PathBuf) -> Result<()> {
             // was resized since (tmux switching clients does this), drawing it would
             // index outside the resized buffer. Skip the frame and lay out again.
             let mut stale_layout = false;
+            let display = picture::Display {
+                picker: &picker,
+                generation: image_generation,
+                revision: image_revision,
+            };
             terminal.draw(|frame| {
                 if frame.area() != area {
                     stale_layout = true;
@@ -6349,17 +6246,12 @@ async fn tui(mut config: Config, config_path: PathBuf) -> Result<()> {
                             break;
                         }
                         if let Some(protocol) = job_poster_protocols.get_mut(&job.name) {
-                            frame.render_stateful_widget(
-                                StatefulImage::default()
-                                    .resize(Resize::Fit(Some(FilterType::Nearest))),
-                                Rect {
+                            protocol.draw(frame, Rect {
                                     x: jobs_area.x + 3,
                                     y,
                                     width: POSTER_WIDTH,
                                     height: 4,
-                                },
-                                protocol,
-                            );
+                                }, &display, FilterType::Nearest);
                         }
                     }
                 }
@@ -6415,6 +6307,7 @@ async fn tui(mut config: Config, config_path: PathBuf) -> Result<()> {
                         file_watched,
                         probe,
                         !settling,
+                        &display,
                     );
                 }
                 frame.render_stateful_widget(download_list, downloads_area, &mut downloads_state);
@@ -6758,12 +6651,8 @@ async fn tui(mut config: Config, config_path: PathBuf) -> Result<()> {
                     if let Some(still) = still
                         && still_width > 0
                     {
-                        frame.render_stateful_widget(
-                            StatefulImage::default().resize(Resize::Fit(Some(FilterType::Triangle))),
-                            Rect { x: inner.x, y: inner.y, width: still_width - 1, height: rows_area.height.min(9) }
-                                .intersection(inner),
-                            still,
-                        );
+                        still.draw(frame, Rect { x: inner.x, y: inner.y, width: still_width - 1, height: rows_area.height.min(9) }
+                                .intersection(inner), &display, FilterType::Triangle);
                     }
                     let value_width = usize::from(rows_area.width.saturating_sub(14));
                     let mut lines: Vec<Line> = meta_rows
@@ -6970,31 +6859,34 @@ async fn tui(mut config: Config, config_path: PathBuf) -> Result<()> {
                                 break;
                             }
                             if let Some(protocol) = explore_poster_protocols.get_mut(&item.id) {
-                                frame.render_stateful_widget(
-                                    StatefulImage::default()
-                                        .resize(Resize::Fit(Some(FilterType::Nearest))),
-                                    Rect {
+                                protocol.draw(frame, Rect {
                                         x: explore_list_area.x + 3,
                                         y,
                                         width: POSTER_WIDTH,
                                         height: 4,
-                                    },
-                                    protocol,
-                                );
+                                    }, &display, FilterType::Nearest);
                             } else if explore.poster_id.as_deref() == Some(item.id.as_str())
                                 && explore.poster_loaded
+                                && let Some(picture) = poster_protocol.as_mut()
                             {
-                                frame.render_stateful_widget(
-                                    StatefulImage::default()
-                                        .resize(Resize::Fit(Some(FilterType::Nearest))),
-                                    Rect {
+                                    let area = Rect {
                                         x: explore_list_area.x + 3,
                                         y,
                                         width: POSTER_WIDTH,
                                         height: 4,
-                                    },
-                                    &mut poster_protocol,
-                                );
+                                    };
+                                    if !picture.draw_kitty(frame, area, &display) {
+                                        let key = (&item.id, image_revision);
+                                        if threaded_poster_key.as_ref().map(|(id, rev)| (id, *rev)) != Some(key) {
+                                            threaded_poster.replace_protocol(picture.fallback(&picker));
+                                            threaded_poster_key = Some((item.id.clone(), image_revision));
+                                        }
+                                        frame.render_stateful_widget(
+                                            StatefulImage::default().resize(Resize::Fit(Some(FilterType::Nearest))),
+                                            area,
+                                            &mut threaded_poster,
+                                        );
+                                    }
                             }
                         }
                         if let Some(item) = filtered.get(explore.selected) {
@@ -7020,6 +6912,7 @@ async fn tui(mut config: Config, config_path: PathBuf) -> Result<()> {
                                     None,
                                     None,
                                     true,
+                                    &display,
                                 );
                                 frame.render_widget(
                                     Paragraph::new(hint),
@@ -7224,6 +7117,7 @@ async fn tui(mut config: Config, config_path: PathBuf) -> Result<()> {
                     .get(selected_download)
                     .map(|entry| (selected_download, entry.item_id.clone())),
             );
+            terminal_graphics::raster::flush(terminal.backend_mut())?;
             if event::poll(Duration::from_millis(250))? {
                 let input = event::read()?;
                 let swallowed = matches!(&input, Event::Key(key) if reply_filter.swallow(key));
@@ -7313,7 +7207,7 @@ async fn tui(mut config: Config, config_path: PathBuf) -> Result<()> {
                             && let Err(error) = request_poster(
                                 browser,
                                 item,
-                                &picker,
+
                                 &poster_cache,
                                 &mut poster_protocol,
                                 &mut poster_task,
@@ -7845,7 +7739,7 @@ async fn tui(mut config: Config, config_path: PathBuf) -> Result<()> {
                         if let Some(task) = preview_episode_task.take() {
                             task.abort();
                         }
-                        poster_protocol.empty_protocol();
+                        poster_protocol = None;
                         explore = None;
                         explore_notice = None;
                     } else if last_ctrl_c.is_some_and(|time| time.elapsed() < Duration::from_secs(1)) {
@@ -7885,7 +7779,7 @@ async fn tui(mut config: Config, config_path: PathBuf) -> Result<()> {
                             if let Some(task) = preview_episode_task.take() {
                                 task.abort();
                             }
-                            poster_protocol.empty_protocol();
+                            poster_protocol = None;
                             explore = None;
                             explore_notice = None;
                         }
@@ -7999,7 +7893,7 @@ async fn tui(mut config: Config, config_path: PathBuf) -> Result<()> {
                         && let Err(error) = request_poster(
                             browser,
                             item,
-                            &picker,
+
                             &poster_cache,
                             &mut poster_protocol,
                             &mut poster_task,
@@ -8112,7 +8006,7 @@ async fn tui(mut config: Config, config_path: PathBuf) -> Result<()> {
                                     file_meta_task = Some(tokio::spawn(jellyfin_file_meta(
                                         api,
                                         entry.item_id.clone(),
-                                        picker.clone(),
+
                                     )));
                                 }
                             }
@@ -8404,8 +8298,10 @@ async fn tui(mut config: Config, config_path: PathBuf) -> Result<()> {
         Ok(())
     }
     .await;
+    let flushed = terminal_graphics::raster::flush(&mut stdout());
     disable_raw_mode()?;
     execute!(stdout(), DisableMouseCapture, LeaveAlternateScreen)?;
+    flushed?;
     result
 }
 
@@ -8616,7 +8512,7 @@ fn message_style(state: &str, message: &str) -> Style {
     }
 }
 
-async fn jellyfin_file_meta(api: JellyfinApi, item_id: String, picker: Picker) -> Result<FileMeta> {
+async fn jellyfin_file_meta(api: JellyfinApi, item_id: String) -> Result<FileMeta> {
     let item: serde_json::Value = api
         .client
         .get(format!(
@@ -8680,7 +8576,7 @@ async fn jellyfin_file_meta(api: JellyfinApi, item_id: String, picker: Picker) -
     }
     let overview = text("Overview").unwrap_or_default();
     let still = match serde_json::from_value::<MediaItem>(item) {
-        Ok(media) => fetch_poster_protocol(api, media, picker, None)
+        Ok(media) => fetch_poster(api, media, None)
             .await
             .ok()
             .flatten()
@@ -8693,7 +8589,6 @@ async fn jellyfin_file_meta(api: JellyfinApi, item_id: String, picker: Picker) -
 async fn jellyfin_job_details(
     api: JellyfinApi,
     item: MediaItem,
-    picker: Picker,
     cached_poster: Option<Vec<u8>>,
 ) -> Result<JobDetails> {
     let details: serde_json::Value = api
@@ -8787,7 +8682,7 @@ async fn jellyfin_job_details(
             );
         }
     }
-    let poster = fetch_poster_protocol(api, item.clone(), picker, cached_poster)
+    let poster = fetch_poster(api, item.clone(), cached_poster)
         .await
         .ok()
         .flatten()
@@ -8943,6 +8838,7 @@ fn render_job_details(
     probe: Option<&std::result::Result<MediaProbe, String>>,
     // false keeps the poster's space but skips drawing (and re-encoding) it.
     show_poster: bool,
+    display: &picture::Display<'_>,
 ) {
     let title = format!("{} Details", icon::INFO);
     let block = panel_block(&title, false);
@@ -8981,13 +8877,14 @@ fn render_job_details(
         && poster_width > 0
         && show_poster
     {
-        frame.render_stateful_widget(
-            StatefulImage::default().resize(Resize::Fit(Some(FilterType::Triangle))),
+        poster.draw(
+            frame,
             Rect {
                 width: poster_width.saturating_sub(1),
                 ..inner
             },
-            poster,
+            display,
+            FilterType::Triangle,
         );
     }
     let text_area = Rect {
@@ -10393,16 +10290,6 @@ jobs: []",
         // Typing afterwards works normally.
         assert!(!filter.swallow(&key('i')));
         assert!(!filter.swallow(&KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)));
-    }
-
-    #[test]
-    fn cell_size_comes_from_the_active_viewer() {
-        let clients = "100\t@1\t19\t39\n200\t@1\t12\t24\n300\t@2\t8\t16\n";
-        assert_eq!(viewer_cell_size(clients, "@1"), Some((12, 24)));
-        assert_eq!(viewer_cell_size(clients, "@2"), Some((8, 16)));
-        assert_eq!(viewer_cell_size(clients, "@3"), None);
-        // Older tmux without cell sizes reports empty or zero fields.
-        assert_eq!(viewer_cell_size("100\t@1\t\t\n200\t@1\t0\t0\n", "@1"), None);
     }
 
     #[test]

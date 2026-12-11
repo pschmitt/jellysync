@@ -36,7 +36,10 @@
           pname = "jellysync";
           inherit version;
           src = ./.;
-          cargoLock.lockFile = ./Cargo.lock;
+          cargoLock = {
+            lockFile = ./Cargo.lock;
+            outputHashes."terminal-graphics-0.1.0" = "sha256-Bstubi+ch3Myg0yJGcKv2k7X4lWW7d9yCFIHqV+Moic=";
+          };
           # For --version (see build.rs): the source has no .git in the Nix build.
           # Tags are not visible to flakes, so Nix builds always name the commit.
           env.JELLYSYNC_GIT_REV = self.shortRev or self.dirtyShortRev or "";

@@ -10,5 +10,8 @@
   },
   "nix": {
     "enabled": true
-  }
+  },
+  "gitIgnoredAuthors": [
+    "353239591+pschmitt-ci[bot]@users.noreply.github.com"
+  ]
 }

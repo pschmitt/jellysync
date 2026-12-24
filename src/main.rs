@@ -9213,7 +9213,7 @@ fn media_summary(probe: &serde_json::Value) -> MediaSummary {
         if let Some(rate) = text(stream, "avg_frame_rate").and_then(|rate| {
             let (num, den) = rate.split_once('/')?;
             let (num, den): (f64, f64) = (num.parse().ok()?, den.parse().ok()?);
-            (den > 0.0 && num > 0.0).then(|| num / den)
+            (den > 0.0 && num > 0.0).then_some(num / den)
         }) {
             parts.push(format!("{rate:.3} fps").replace(".000", ""));
         }

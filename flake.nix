@@ -38,7 +38,7 @@
           src = ./.;
           cargoLock = {
             lockFile = ./Cargo.lock;
-            outputHashes."terminal-graphics-0.1.0" = "sha256-01IomnHfCGoarfSVrgZN3Sby82x6MKzN7dogeqgf7v4=";
+            outputHashes."terminal-graphics-0.1.0" = "sha256-9k5MkeUilNpI4vlLrmHY9kOAipQ9Dxo+lZkxCvMsVhQ=";
           };
           # For --version (see build.rs): the source has no .git in the Nix build.
           # Tags are not visible to flakes, so Nix builds always name the commit.

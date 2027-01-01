@@ -10,7 +10,7 @@ name = "jellysync"
 path = "src/main.rs"
 
 [dependencies]
-terminal-graphics = { git = "https://github.com/pschmitt/console", rev = "4055623850bcde6b9d8b9391ffb169f4a663b953", features = ["raster"] }
+terminal-graphics = { git = "https://github.com/pschmitt/console", rev = "77e0278775f1a48ff5f75fd877edcb842c7411ca", features = ["raster"] }
 anyhow = "1"
 clap = { version = "4", features = ["derive"] }
 clap_complete = "4"
